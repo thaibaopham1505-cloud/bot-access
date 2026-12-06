@@ -57,10 +57,12 @@ SUSPECT_FILE = "suspect_users.json"
 TICKET_FILE = "ticket_config.json"
 TICKET_QR_FILE = "ticket_qr.png"
 GRANTED_LOG_FILE = "granted_drive_history.json"
+BUYER_COUNTER_FILE = "buyer_counter.json"
 
 ADMIN_DISCORD_ID = 1147472701410263041
 SUPPLIER_ROLE_NAME = "Supplier"
 WELCOME_CHANNEL_ID = 1578977253839081613
+BUYER_LOG_CHANNEL_ID = 1578623906493759689
 MAIL_CHANNEL_MENTION = "<#1578980935901126726>"
 DEFAULT_DAILY_LIMIT = 2
 
@@ -123,6 +125,22 @@ def save_json(filename: str, data: dict) -> None:
 
 def now_vn() -> datetime.datetime:
   return datetime.datetime.now(TZ_VN)
+
+
+def format_ordinal(n: int) -> str:
+  if 11 <= (n % 100) <= 13:
+    suffix = "th"
+  else:
+    suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+  return f"{n}{suffix}"
+
+
+def next_buyer_ordinal_str() -> str:
+  counter_data = load_json(BUYER_COUNTER_FILE)
+  current_count = int(counter_data.get("count", 0)) + 1
+  counter_data["count"] = current_count
+  save_json(BUYER_COUNTER_FILE, counter_data)
+  return format_ordinal(current_count)
 
 
 def get_resets_after_str() -> str:
@@ -1112,7 +1130,7 @@ async def teaser2_cmd(ctx: commands.Context):
     os.remove(PENDING_TEASER_FILE)
 
 
-# ================= XỬ LÝ MENTION ADD ROLE (@bot @user @role), ĐĂNG KÝ EMAIL & HẠN MỨC =================
+# ================= XỬ LÝ MENTION ADD ROLE (@bot @user @role hoặc tên/ID role), ĐĂNG KÝ EMAIL & HẠN MỨC =================
 @bot.event
 async def on_message(message: discord.Message):
   if message.author.bot:
@@ -1121,7 +1139,7 @@ async def on_message(message: discord.Message):
   content = message.content.strip()
   user_str_id = str(message.author.id)
 
-  # 1) Cú pháp: @bot @user @role
+  # 1) Cú pháp: @bot @user @role  HOẶC  @bot @user TênRole / IDRole (lọc sạch ký tự ẩn Discord Web)
   if (
       bot.user
       and message.guild
@@ -1130,6 +1148,23 @@ async def on_message(message: discord.Message):
   ):
     target_members = [m for m in message.mentions if m.id != bot.user.id]
     target_roles = [r for r in message.role_mentions if not r.is_default()]
+
+    if target_members and not target_roles:
+      cleaned_text = re.sub(r"<@!?&?\d+>", "", content)
+      cleaned_text = re.sub(
+          r"[\u200b\u200c\u200d\ufeff\xa0]", " ", cleaned_text
+      ).strip()
+      if cleaned_text:
+        for role in message.guild.roles:
+          if role.is_default():
+            continue
+          if (
+              role.name.strip().lower() == cleaned_text.lower()
+              or str(role.id) == cleaned_text
+          ):
+            target_roles.append(role)
+            break
+
     if target_members and target_roles:
       try:
         await message.delete()
@@ -1147,12 +1182,46 @@ async def on_message(message: discord.Message):
           )
           return
 
-      role_names = ", ".join(f"`{r.name}`" for r in target_roles)
-      member_names = ", ".join(f"`{m.display_name}`" for m in target_members)
+      granted_date_str = now_vn().strftime("%d/%m/%Y")
+      welcome_channel = bot.get_channel(WELCOME_CHANNEL_ID)
+      buyer_log_channel = bot.get_channel(BUYER_LOG_CHANNEL_ID)
+
+      for target_mem in target_members:
+        if isinstance(welcome_channel, discord.TextChannel):
+          welcome_msg = (
+              f"👑 **WELCOME TO OUR PREMIUM** {target_mem.mention}\n"
+              "> **📜 Read Rules:** <#1578980678538764368> \n"
+              "> **✉️ Show Mail & TikTok:** <#1578980935901126726>"
+              " <#1578980980323254314> \n"
+              "> **🎬 Show Edit:** <#1578981301913002004> \n"
+              "> **⚠️ Notice:** You **will not be allowed to use Premium**"
+              " until all steps above are completed."
+          )
+          await welcome_channel.send(
+              welcome_msg,
+              allowed_mentions=discord.AllowedMentions(
+                  users=[target_mem], roles=False, everyone=False
+              ),
+          )
+
+        if isinstance(buyer_log_channel, discord.TextChannel):
+          ordinal_str = next_buyer_ordinal_str()
+          buyer_msg = (
+              f"**🎉  Welcome to the {ordinal_str} Buyer ({granted_date_str})**"
+              f" {target_mem.mention}"
+          )
+          await buyer_log_channel.send(
+              buyer_msg,
+              allowed_mentions=discord.AllowedMentions(
+                  users=[target_mem], roles=False, everyone=False
+              ),
+          )
+
+      role_names = ", ".join(f"**{r.name}**" for r in target_roles)
       await message.channel.send(
-          f"✅ Đã cấp role {role_names} cho {member_names}.",
+          f"✅ Đã cấp role {role_names} cho"
+          f" {', '.join(m.mention for m in target_members)}.",
           allowed_mentions=discord.AllowedMentions.none(),
-          delete_after=6,
       )
       return
 
