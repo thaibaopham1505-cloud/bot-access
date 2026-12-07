@@ -289,7 +289,7 @@ def get_drive_metadata_and_share(item_id: str, email_to_share: str):
           )
           .execute()
       )
-      item_name = meta.get("name", "Drive Item")
+      item_name = (meta.get("name") or "").strip() or "Drive Item"
       is_folder = meta.get("mimeType") == "application/vnd.google-apps.folder"
       web_link = meta.get(
           "webViewLink", f"https://drive.google.com/open?id={item_id}"
@@ -318,7 +318,7 @@ def get_drive_metadata_and_share(item_id: str, email_to_share: str):
 
 def fetch_drive_name_and_link(
     item_id: str, fallback_link: str
-) -> tuple[str, str]:
+) -> tuple[bool, str, str]:
   try:
     creds = service_account.Credentials.from_service_account_file(
         SERVICE_ACCOUNT_FILE, scopes=SCOPES
@@ -333,11 +333,13 @@ def fetch_drive_name_and_link(
         )
         .execute()
     )
-    name = meta.get("name") or item_id
+    name = (meta.get("name") or "").strip()
+    if not name:
+      return False, "", "Không lấy được tên tệp/thư mục từ Google Drive!"
     link = meta.get("webViewLink") or fallback_link
-    return name, link
-  except Exception:
-    return item_id, fallback_link
+    return True, name, link
+  except Exception as e:
+    return False, "", str(e)
 
 
 # ================= DỰNG NỘI DUNG KHUNG DUYỆT LINK =================
@@ -645,7 +647,11 @@ class PersistentUploadView(discord.ui.View):
       )
 
       saved_meta = pending_data.get(target_item_id, {})
-      display_name = saved_meta.get("item_name") or item_name
+      saved_name = (saved_meta.get("item_name") or "").strip()
+      if not saved_name or saved_name == target_item_id:
+        display_name = item_name
+      else:
+        display_name = saved_name
       display_link = saved_meta.get("drive_link") or web_link
 
       approved_reply = (
@@ -1000,9 +1006,15 @@ async def upload_cmd(ctx: commands.Context):
       )
       return
 
-    item_name, final_link = await asyncio.to_thread(
+    ok_meta, item_name, final_link_or_err = await asyncio.to_thread(
         fetch_drive_name_and_link, item_id, raw_link
     )
+    if not ok_meta:
+      await ctx.send(
+          f"❌ Không lấy được tên tệp/thư mục trên Drive: `{final_link_or_err}`\n"
+          "Vui lòng kiểm tra file `credentials.json` hoặc quyền chia sẻ link rồi gõ `!upload` lại."
+      )
+      return
 
     staged_uploads[ctx.author.id] = {
         "ready": True,
@@ -1010,15 +1022,15 @@ async def upload_cmd(ctx: commands.Context):
         "is_folder": is_folder,
         "item_id": item_id,
         "item_name": item_name,
-        "drive_link": final_link,
+        "drive_link": final_link_or_err,
         "duration_str": duration_str,
         "files_str": files_str,
         "size_str": size_str,
     }
 
     await ctx.send(
-        "✅ Đã lưu thông tin! Bây giờ hãy vào kênh bất kỳ và gõ **`!upload`**"
-        " thêm lần nữa để đăng khung duyệt link."
+        f"✅ Đã lưu thông tin **{item_name}**! Bây giờ hãy vào kênh bất kỳ và gõ"
+        " **`!upload`** thêm lần nữa để đăng khung duyệt link."
     )
 
   except asyncio.TimeoutError:
