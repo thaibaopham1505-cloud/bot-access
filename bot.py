@@ -396,10 +396,13 @@ class FinalBillConfirmView(discord.ui.View):
 
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="✅ Đã gửi bill cho Admin.",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("✅ Đã gửi bill cho Admin.")
 
     try:
       admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
@@ -429,10 +432,13 @@ class FinalBillConfirmView(discord.ui.View):
 
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="❌ Đã hủy.",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("❌ Đã hủy.")
 
 
 class TicketDecisionView(discord.ui.View):
@@ -452,10 +458,13 @@ class TicketDecisionView(discord.ui.View):
   ):
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="📸 Gửi **1 ảnh bill** tại đây:",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("📸 Gửi **1 ảnh bill** tại đây:")
 
     def check_bill_image(m: discord.Message) -> bool:
       if (
@@ -512,10 +521,13 @@ class TicketDecisionView(discord.ui.View):
   ):
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="❌ Đã hủy mua Premium.",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("❌ Đã hủy mua Premium.")
 
 
 class PersistentTicketPanelView(discord.ui.View):
