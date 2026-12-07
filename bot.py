@@ -57,10 +57,12 @@ SUSPECT_FILE = "suspect_users.json"
 TICKET_FILE = "ticket_config.json"
 TICKET_QR_FILE = "ticket_qr.png"
 GRANTED_LOG_FILE = "granted_drive_history.json"
+BUYER_COUNTER_FILE = "buyer_counter.json"
 
 ADMIN_DISCORD_ID = 1147472701410263041
 SUPPLIER_ROLE_NAME = "Supplier"
 WELCOME_CHANNEL_ID = 1578977253839081613
+BUYER_LOG_CHANNEL_ID = 1578623906493759689
 MAIL_CHANNEL_MENTION = "<#1578980935901126726>"
 DEFAULT_DAILY_LIMIT = 2
 
@@ -123,6 +125,22 @@ def save_json(filename: str, data: dict) -> None:
 
 def now_vn() -> datetime.datetime:
   return datetime.datetime.now(TZ_VN)
+
+
+def format_ordinal(n: int) -> str:
+  if 11 <= (n % 100) <= 13:
+    suffix = "th"
+  else:
+    suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+  return f"{n}{suffix}"
+
+
+def next_buyer_ordinal_str() -> str:
+  counter_data = load_json(BUYER_COUNTER_FILE)
+  current_count = int(counter_data.get("count", 0)) + 1
+  counter_data["count"] = current_count
+  save_json(BUYER_COUNTER_FILE, counter_data)
+  return format_ordinal(current_count)
 
 
 def get_resets_after_str() -> str:
@@ -284,12 +302,11 @@ def get_drive_metadata_and_share(item_id: str, email_to_share: str):
           service.files()
           .get(
               fileId=item_id,
-              fields="name, mimeType, webViewLink",
+              fields="mimeType, webViewLink",
               supportsAllDrives=True,
           )
           .execute()
       )
-      item_name = meta.get("name", "Drive Item")
       is_folder = meta.get("mimeType") == "application/vnd.google-apps.folder"
       web_link = meta.get(
           "webViewLink", f"https://drive.google.com/open?id={item_id}"
@@ -310,7 +327,7 @@ def get_drive_metadata_and_share(item_id: str, email_to_share: str):
         supportsAllDrives=True,
     ).execute()
 
-    return True, item_name, web_link, is_folder
+    return True, item_id, web_link, is_folder
   except Exception as e:
     print(f"[Google Drive Permission Error]: {e}")
     return False, None, None, str(e)
@@ -319,31 +336,14 @@ def get_drive_metadata_and_share(item_id: str, email_to_share: str):
 def fetch_drive_name_and_link(
     item_id: str, fallback_link: str
 ) -> tuple[str, str]:
-  try:
-    creds = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES
-    )
-    service = build("drive", "v3", credentials=creds)
-    meta = (
-        service.files()
-        .get(
-            fileId=item_id,
-            fields="name, webViewLink",
-            supportsAllDrives=True,
-        )
-        .execute()
-    )
-    name = meta.get("name") or item_id
-    link = meta.get("webViewLink") or fallback_link
-    return name, link
-  except Exception:
-    return item_id, fallback_link
+  clean_link = fallback_link.strip() or f"https://drive.google.com/open?id={item_id}"
+  return item_id, clean_link
 
 
 # ================= DỰNG NỘI DUNG KHUNG DUYỆT LINK =================
 def build_drive_request_message(data: dict) -> str:
   uploader_mention = f"<@{data['uploader_id']}>"
-  item_name = data["item_name"]
+  item_id = data["item_id"]
   drive_link = data["drive_link"]
   size_str = data["size_str"]
 
@@ -352,7 +352,7 @@ def build_drive_request_message(data: dict) -> str:
     return (
         "✅ **DRIVE ACCESS REQUEST**\n"
         f"> > **👤 Upload by:** {uploader_mention}\n"
-        f"> > **📂 Item:** [{item_name}]({drive_link})\n"
+        f"> > **📂 Item:** [{item_id}]({drive_link})\n"
         f"> > **📄 File:** `{files_str}`\n"
         f"> > **⚖️ Size:** `{size_str}`\n"
         "-# Select the button below to approve the link"
@@ -362,7 +362,7 @@ def build_drive_request_message(data: dict) -> str:
   return (
       "✅ **DRIVE ACCESS REQUEST**\n"
       f"> > **👤 Upload by:** {uploader_mention}\n"
-      f"> > **📂 Item:** [{item_name}]({drive_link})\n"
+      f"> > **📂 Item:** [{item_id}]({drive_link})\n"
       f"> > **⏳ Duration:** `{duration_str}`\n"
       f"> > **⚖️ Size:** `{size_str}`\n"
       "-# Select the button below to approve the link"
@@ -625,7 +625,7 @@ class PersistentUploadView(discord.ui.View):
         )
         return
 
-      ok, item_name, web_link, is_folder_or_err = get_drive_metadata_and_share(
+      ok, _, web_link, is_folder_or_err = get_drive_metadata_and_share(
           target_item_id, target_email
       )
       if not ok:
@@ -645,13 +645,13 @@ class PersistentUploadView(discord.ui.View):
       )
 
       saved_meta = pending_data.get(target_item_id, {})
-      display_name = saved_meta.get("item_name") or item_name
+      display_id = saved_meta.get("item_id") or target_item_id
       display_link = saved_meta.get("drive_link") or web_link
 
       approved_reply = (
           "✅ **DRIVE ACCESS APPROVED**\n"
           f"> > **👤 Approved by:** {user.mention}\n"
-          f"> > **📂 Item:** [{display_name}]({display_link})\n"
+          f"> > **📂 Item:** [{display_id}]({display_link})\n"
           f"> > **✉️ Email:** `{target_email}`\n"
           f"> > **⏳ Remaining approvals:** `{remaining_val} (Resets after"
           f" {reset_left})`"
@@ -668,7 +668,7 @@ class PersistentUploadView(discord.ui.View):
           admin_log_msg = (
               "📋 **DRIVE ACCESS STATUS**\n"
               f"> > **👤 Member:** {user.mention}{suspect_tag}\n"
-              f"> > **📂 Item:** [{display_name}]({display_link})\n"
+              f"> > **📂 Item:** [{display_id}]({display_link})\n"
               f"> > **📧 Registered email:** `{target_email}`\n"
               f"> > **🕒 Approved at:** `{approved_at_str}`"
           )
@@ -918,12 +918,11 @@ async def upload_cmd(ctx: commands.Context):
   # Lần 2: Đã có dữ liệu đã hỏi từ lần 1 -> gõ !upload ở kênh bất kỳ để đăng khung
   if staged and staged.get("ready"):
     item_id = staged["item_id"]
-    item_name = staged["item_name"]
     drive_link = staged["drive_link"]
 
     pending_data = load_json(PENDING_UPLOAD_FILE)
     pending_data[item_id] = {
-        "item_name": item_name,
+        "item_id": item_id,
         "drive_link": drive_link,
     }
     save_json(PENDING_UPLOAD_FILE, pending_data)
@@ -944,7 +943,6 @@ async def upload_cmd(ctx: commands.Context):
     map_data = load_json(MESSAGE_MAP_FILE)
     map_data[str(sent_msg.id)] = {
         "item_id": item_id,
-        "item_name": item_name,
         "drive_link": drive_link,
     }
     save_json(MESSAGE_MAP_FILE, map_data)
@@ -1000,7 +998,7 @@ async def upload_cmd(ctx: commands.Context):
       )
       return
 
-    item_name, final_link = await asyncio.to_thread(
+    _, final_link = await asyncio.to_thread(
         fetch_drive_name_and_link, item_id, raw_link
     )
 
@@ -1009,7 +1007,6 @@ async def upload_cmd(ctx: commands.Context):
         "uploader_id": ctx.author.id,
         "is_folder": is_folder,
         "item_id": item_id,
-        "item_name": item_name,
         "drive_link": final_link,
         "duration_str": duration_str,
         "files_str": files_str,
@@ -1112,7 +1109,7 @@ async def teaser2_cmd(ctx: commands.Context):
     os.remove(PENDING_TEASER_FILE)
 
 
-# ================= XỬ LÝ MENTION ADD ROLE (@bot @user @role), ĐĂNG KÝ EMAIL & HẠN MỨC =================
+# ================= XỬ LÝ MENTION ADD ROLE (@bot @user @role hoặc tên/ID role), ĐĂNG KÝ EMAIL & HẠN MỨC =================
 @bot.event
 async def on_message(message: discord.Message):
   if message.author.bot:
@@ -1121,7 +1118,7 @@ async def on_message(message: discord.Message):
   content = message.content.strip()
   user_str_id = str(message.author.id)
 
-  # 1) Cú pháp: @bot @user @role
+  # 1) Cú pháp: @bot @user @role  HOẶC  @bot @user TênRole / IDRole (lọc sạch ký tự ẩn Discord Web)
   if (
       bot.user
       and message.guild
@@ -1130,6 +1127,23 @@ async def on_message(message: discord.Message):
   ):
     target_members = [m for m in message.mentions if m.id != bot.user.id]
     target_roles = [r for r in message.role_mentions if not r.is_default()]
+
+    if target_members and not target_roles:
+      cleaned_text = re.sub(r"<@!?&?\d+>", "", content)
+      cleaned_text = re.sub(
+          r"[\u200b\u200c\u200d\ufeff\xa0]", " ", cleaned_text
+      ).strip()
+      if cleaned_text:
+        for role in message.guild.roles:
+          if role.is_default():
+            continue
+          if (
+              role.name.strip().lower() == cleaned_text.lower()
+              or str(role.id) == cleaned_text
+          ):
+            target_roles.append(role)
+            break
+
     if target_members and target_roles:
       try:
         await message.delete()
@@ -1147,12 +1161,46 @@ async def on_message(message: discord.Message):
           )
           return
 
-      role_names = ", ".join(f"`{r.name}`" for r in target_roles)
-      member_names = ", ".join(f"`{m.display_name}`" for m in target_members)
+      granted_date_str = now_vn().strftime("%d/%m/%Y")
+      welcome_channel = bot.get_channel(WELCOME_CHANNEL_ID)
+      buyer_log_channel = bot.get_channel(BUYER_LOG_CHANNEL_ID)
+
+      for target_mem in target_members:
+        if isinstance(welcome_channel, discord.TextChannel):
+          welcome_msg = (
+              f"👑 **WELCOME TO OUR PREMIUM** {target_mem.mention}\n"
+              "> **📜 Read Rules:** <#1578980678538764368> \n"
+              "> **✉️ Show Mail & TikTok:** <#1578980935901126726>"
+              " <#1578980980323254314> \n"
+              "> **🎬 Show Edit:** <#1578981301913002004> \n"
+              "> **⚠️ Notice:** You **will not be allowed to use Premium**"
+              " until all steps above are completed."
+          )
+          await welcome_channel.send(
+              welcome_msg,
+              allowed_mentions=discord.AllowedMentions(
+                  users=[target_mem], roles=False, everyone=False
+              ),
+          )
+
+        if isinstance(buyer_log_channel, discord.TextChannel):
+          ordinal_str = next_buyer_ordinal_str()
+          buyer_msg = (
+              f"**🎉  Welcome to the {ordinal_str} Buyer ({granted_date_str})**"
+              f" {target_mem.mention}"
+          )
+          await buyer_log_channel.send(
+              buyer_msg,
+              allowed_mentions=discord.AllowedMentions(
+                  users=[target_mem], roles=False, everyone=False
+              ),
+          )
+
+      role_names = ", ".join(f"**{r.name}**" for r in target_roles)
       await message.channel.send(
-          f"✅ Đã cấp role {role_names} cho {member_names}.",
+          f"✅ Đã cấp role {role_names} cho"
+          f" {', '.join(m.mention for m in target_members)}.",
           allowed_mentions=discord.AllowedMentions.none(),
-          delete_after=6,
       )
       return
 
