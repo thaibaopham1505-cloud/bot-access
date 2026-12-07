@@ -370,6 +370,71 @@ def build_drive_request_message(data: dict) -> str:
 
 
 # ================= VIEW & NÚT TICKET PREMIUM =================
+class FinalBillConfirmView(discord.ui.View):
+
+  def __init__(
+      self,
+      buyer: discord.abc.User,
+      bill_bytes: bytes,
+      bill_filename: str,
+  ):
+    super().__init__(timeout=180)
+    self.buyer = buyer
+    self.bill_bytes = bill_bytes
+    self.bill_filename = bill_filename
+
+  @discord.ui.button(
+      label="Xác nhận gửi cho Admin",
+      style=discord.ButtonStyle.success,
+      emoji="✅",
+  )
+  async def final_send_btn(
+      self, interaction: discord.Interaction, button: discord.ui.Button
+  ):
+    if interaction.user.id != self.buyer.id:
+      return
+
+    for child in self.children:
+      child.disabled = True
+    await interaction.response.edit_message(
+        content="✅ Đã gửi bill cho Admin.",
+        view=self,
+    )
+
+    try:
+      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
+          ADMIN_DISCORD_ID
+      )
+      if admin_user:
+        bill_file = discord.File(
+            io.BytesIO(self.bill_bytes), filename=self.bill_filename
+        )
+        await admin_user.send(
+            content=f"💳 Người mua: {interaction.user.mention}",
+            file=bill_file,
+        )
+    except Exception as e:
+      print(f"[Ticket Admin DM Error]: {e}")
+
+  @discord.ui.button(
+      label="Hủy",
+      style=discord.ButtonStyle.danger,
+      emoji="❌",
+  )
+  async def final_cancel_btn(
+      self, interaction: discord.Interaction, button: discord.ui.Button
+  ):
+    if interaction.user.id != self.buyer.id:
+      return
+
+    for child in self.children:
+      child.disabled = True
+    await interaction.response.edit_message(
+        content="❌ Đã hủy.",
+        view=self,
+    )
+
+
 class TicketDecisionView(discord.ui.View):
 
   def __init__(self, buyer: discord.abc.User):
@@ -380,7 +445,7 @@ class TicketDecisionView(discord.ui.View):
       label="Xác nhận mua Premium",
       style=discord.ButtonStyle.success,
       emoji="✅",
-      custom_id="ticket_confirm_buy_premium_v1",
+      custom_id="ticket_confirm_buy_premium_v3",
   )
   async def confirm_buy(
       self, interaction: discord.Interaction, button: discord.ui.Button
@@ -388,31 +453,59 @@ class TicketDecisionView(discord.ui.View):
     for child in self.children:
       child.disabled = True
     await interaction.response.edit_message(
-        content="✅ Đã ghi nhận **Xác nhận mua Premium** và gửi tới Admin.",
+        content="📸 Gửi **1 ảnh bill** tại đây:",
         view=self,
     )
-    try:
-      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-          ADMIN_DISCORD_ID
+
+    def check_bill_image(m: discord.Message) -> bool:
+      if (
+          m.author.id != interaction.user.id
+          or m.channel.id != interaction.channel.id
+      ):
+        return False
+      return any(
+          att.filename.lower().endswith(
+              (".png", ".jpg", ".jpeg", ".webp", ".gif")
+          )
+          or (att.content_type and att.content_type.startswith("image/"))
+          for att in m.attachments
       )
-      if admin_user:
-        embed = discord.Embed(
-            title="💳 XÁC NHẬN MUA PREMIUM",
-            description=(
-                f"Người dùng {interaction.user.mention} (`{interaction.user.id}`)"
-                " đã bấm **Xác nhận mua Premium**."
-            ),
-            color=discord.Color.blue(),
-        )
-        await admin_user.send(embed=embed)
+
+    try:
+      bill_msg = await bot.wait_for(
+          "message", timeout=180.0, check=check_bill_image
+      )
+      bill_att = next(
+          att
+          for att in bill_msg.attachments
+          if att.filename.lower().endswith(
+              (".png", ".jpg", ".jpeg", ".webp", ".gif")
+          )
+          or (att.content_type and att.content_type.startswith("image/"))
+      )
+      bill_bytes = await bill_att.read()
+      bill_filename = bill_att.filename or "bill.png"
+
+      preview_file = discord.File(
+          io.BytesIO(bill_bytes), filename=bill_filename
+      )
+      await interaction.followup.send(
+          content="🔎 Xác nhận gửi ảnh bill này cho Admin?",
+          file=preview_file,
+          view=FinalBillConfirmView(
+              interaction.user, bill_bytes, bill_filename
+          ),
+      )
+    except asyncio.TimeoutError:
+      await interaction.followup.send("⌛ Hết thời gian gửi bill.")
     except Exception as e:
-      print(f"[Ticket Admin DM Error]: {e}")
+      print(f"[Ticket Bill Wait Error]: {e}")
 
   @discord.ui.button(
       label="Không mua",
       style=discord.ButtonStyle.danger,
       emoji="❌",
-      custom_id="ticket_cancel_buy_premium_v1",
+      custom_id="ticket_cancel_buy_premium_v3",
   )
   async def cancel_buy(
       self, interaction: discord.Interaction, button: discord.ui.Button
@@ -420,25 +513,9 @@ class TicketDecisionView(discord.ui.View):
     for child in self.children:
       child.disabled = True
     await interaction.response.edit_message(
-        content="❌ Đã ghi nhận **Không mua** và thông báo tới Admin.",
+        content="❌ Đã hủy mua Premium.",
         view=self,
     )
-    try:
-      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-          ADMIN_DISCORD_ID
-      )
-      if admin_user:
-        embed = discord.Embed(
-            title="🚫 HỦY MUA PREMIUM",
-            description=(
-                f"Người dùng {interaction.user.mention} (`{interaction.user.id}`)"
-                " đã bấm **Không mua**."
-            ),
-            color=discord.Color.blue(),
-        )
-        await admin_user.send(embed=embed)
-    except Exception as e:
-      print(f"[Ticket Admin DM Cancel Error]: {e}")
 
 
 class PersistentTicketPanelView(discord.ui.View):
@@ -450,7 +527,7 @@ class PersistentTicketPanelView(discord.ui.View):
       label="Buy Premium",
       style=discord.ButtonStyle.primary,
       emoji="💵",
-      custom_id="persistent_buy_premium_ticket_v1",
+      custom_id="persistent_buy_premium_ticket_v3",
   )
   async def buy_premium_btn(
       self, interaction: discord.Interaction, button: discord.ui.Button
