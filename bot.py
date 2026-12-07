@@ -384,7 +384,7 @@ class FinalBillConfirmView(discord.ui.View):
     self.bill_filename = bill_filename
 
   @discord.ui.button(
-      label="Xác nhận gửi cho Admin",
+      label="Xác nhận gửi admin",
       style=discord.ButtonStyle.success,
       emoji="✅",
   )
@@ -396,10 +396,11 @@ class FinalBillConfirmView(discord.ui.View):
 
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="✅ Đã gửi bill cho Admin.",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
 
     try:
       admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
@@ -413,8 +414,10 @@ class FinalBillConfirmView(discord.ui.View):
             content=f"💳 Người mua: {interaction.user.mention}",
             file=bill_file,
         )
+      await interaction.followup.send("✅ Đã chuyển bill cho Admin.")
     except Exception as e:
       print(f"[Ticket Admin DM Error]: {e}")
+      await interaction.followup.send("❌ Gửi bill cho Admin thất bại.")
 
   @discord.ui.button(
       label="Hủy",
@@ -429,10 +432,13 @@ class FinalBillConfirmView(discord.ui.View):
 
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="❌ Đã hủy.",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("❌ Đã hủy.")
 
 
 class TicketDecisionView(discord.ui.View):
@@ -452,10 +458,13 @@ class TicketDecisionView(discord.ui.View):
   ):
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="📸 Gửi **1 ảnh bill** tại đây:",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("📸 **Vui lòng gửi bill chuyển khoản cho bot**")
 
     def check_bill_image(m: discord.Message) -> bool:
       if (
@@ -490,7 +499,7 @@ class TicketDecisionView(discord.ui.View):
           io.BytesIO(bill_bytes), filename=bill_filename
       )
       await interaction.followup.send(
-          content="🔎 Xác nhận gửi ảnh bill này cho Admin?",
+          content="🔎 Xác nhận gửi bill này cho Admin?",
           file=preview_file,
           view=FinalBillConfirmView(
               interaction.user, bill_bytes, bill_filename
@@ -512,10 +521,13 @@ class TicketDecisionView(discord.ui.View):
   ):
     for child in self.children:
       child.disabled = True
-    await interaction.response.edit_message(
-        content="❌ Đã hủy mua Premium.",
-        view=self,
-    )
+    await interaction.response.defer()
+    try:
+      await interaction.message.edit(view=self)
+    except Exception:
+      pass
+
+    await interaction.followup.send("❌ Đã hủy mua Premium.")
 
 
 class PersistentTicketPanelView(discord.ui.View):
