@@ -370,6 +370,88 @@ def build_drive_request_message(data: dict) -> str:
 
 
 # ================= VIEW & NÚT TICKET PREMIUM =================
+class FinalBillConfirmView(discord.ui.View):
+
+  def __init__(
+      self,
+      buyer: discord.abc.User,
+      bill_bytes: bytes,
+      bill_filename: str,
+  ):
+    super().__init__(timeout=180)
+    self.buyer = buyer
+    self.bill_bytes = bill_bytes
+    self.bill_filename = bill_filename
+
+  @discord.ui.button(
+      label="Xác nhận gửi cho Admin",
+      style=discord.ButtonStyle.success,
+      emoji="✅",
+  )
+  async def final_send_btn(
+      self, interaction: discord.Interaction, button: discord.ui.Button
+  ):
+    if interaction.user.id != self.buyer.id:
+      return
+
+    for child in self.children:
+      child.disabled = True
+    await interaction.response.edit_message(
+        content=(
+            "✅ **Đã gửi ảnh bill chuyển khoản cho Admin!** Vui lòng chờ Admin"
+            " kiểm tra và nâng cấp Premium cho bạn."
+        ),
+        view=self,
+    )
+
+    try:
+      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
+          ADMIN_DISCORD_ID
+      )
+      if admin_user:
+        user_emails = load_user_emails()
+        reg_email = user_emails.get(str(interaction.user.id), "Chưa đăng ký")
+        sent_time = now_vn().strftime("%H:%M - %d/%m/%Y")
+
+        embed = discord.Embed(
+            title="💳 XÁC NHẬN MUA PREMIUM & BILL CHUYỂN KHOẢN",
+            description=(
+                f"> **👤 Người mua:** {interaction.user.mention}"
+                f" (`{interaction.user.name}` | ID: `{interaction.user.id}`)\n"
+                f"> **📧 Email đã đăng ký:** `{reg_email}`\n"
+                f"> **🕒 Thời gian:** `{sent_time}`\n"
+                "> **📌 Trạng thái:** Đã xác nhận mua Premium và gửi ảnh bill"
+                " bên dưới."
+            ),
+            color=discord.Color.green(),
+        )
+        bill_file = discord.File(
+            io.BytesIO(self.bill_bytes), filename=self.bill_filename
+        )
+        embed.set_image(url=f"attachment://{self.bill_filename}")
+        await admin_user.send(embed=embed, file=bill_file)
+    except Exception as e:
+      print(f"[Ticket Admin DM Error]: {e}")
+
+  @discord.ui.button(
+      label="Hủy",
+      style=discord.ButtonStyle.danger,
+      emoji="❌",
+  )
+  async def final_cancel_btn(
+      self, interaction: discord.Interaction, button: discord.ui.Button
+  ):
+    if interaction.user.id != self.buyer.id:
+      return
+
+    for child in self.children:
+      child.disabled = True
+    await interaction.response.edit_message(
+        content="❌ Đã hủy gửi bill mua Premium.",
+        view=self,
+    )
+
+
 class TicketDecisionView(discord.ui.View):
 
   def __init__(self, buyer: discord.abc.User):
@@ -388,25 +470,71 @@ class TicketDecisionView(discord.ui.View):
     for child in self.children:
       child.disabled = True
     await interaction.response.edit_message(
-        content="✅ Đã ghi nhận **Xác nhận mua Premium** và gửi tới Admin.",
+        content=(
+            "📸 **Vui lòng gửi ảnh bill chuyển khoản** ngay tại đây (trong"
+            " vòng 3 phút) để bot gửi cho Admin xác nhận!"
+        ),
         view=self,
     )
-    try:
-      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-          ADMIN_DISCORD_ID
+
+    def check_bill_image(m: discord.Message) -> bool:
+      if m.author.id != interaction.user.id:
+        return False
+      if m.channel.id != interaction.channel.id:
+        return False
+      return any(
+          att.filename.lower().endswith(
+              (".png", ".jpg", ".jpeg", ".webp", ".gif")
+          )
+          or (att.content_type and att.content_type.startswith("image/"))
+          for att in m.attachments
       )
-      if admin_user:
-        embed = discord.Embed(
-            title="💳 XÁC NHẬN MUA PREMIUM",
-            description=(
-                f"Người dùng {interaction.user.mention} (`{interaction.user.id}`)"
-                " đã bấm **Xác nhận mua Premium**."
-            ),
-            color=discord.Color.blue(),
-        )
-        await admin_user.send(embed=embed)
+
+    try:
+      bill_msg = await bot.wait_for(
+          "message", timeout=180.0, check=check_bill_image
+      )
+      bill_att = next(
+          att
+          for att in bill_msg.attachments
+          if att.filename.lower().endswith(
+              (".png", ".jpg", ".jpeg", ".webp", ".gif")
+          )
+          or (att.content_type and att.content_type.startswith("image/"))
+      )
+      bill_bytes = await bill_att.read()
+      bill_filename = bill_att.filename or "bill_chuyen_khoan.png"
+
+      preview_embed = discord.Embed(
+          title="🔎 XÁC NHẬN GỬI BILL CHO ADMIN",
+          description=(
+              "Bot đã nhận được ảnh bill chuyển khoản của bạn bên dưới.\n"
+              "Bấm **✅ Xác nhận gửi cho Admin** để hoàn tất mua **Premium**!"
+          ),
+          color=discord.Color.blue(),
+      )
+      preview_file = discord.File(
+          io.BytesIO(bill_bytes), filename=bill_filename
+      )
+      preview_embed.set_image(url=f"attachment://{bill_filename}")
+
+      await interaction.followup.send(
+          embed=preview_embed,
+          file=preview_file,
+          view=FinalBillConfirmView(
+              interaction.user, bill_bytes, bill_filename
+          ),
+      )
+    except asyncio.TimeoutError:
+      await interaction.followup.send(
+          "⌛ Đã hết thời gian gửi ảnh bill (3 phút). Nếu muốn tiếp tục, vui"
+          " lòng bấm lại nút **Buy Premium** ở kênh ticket.",
+      )
     except Exception as e:
-      print(f"[Ticket Admin DM Error]: {e}")
+      print(f"[Ticket Bill Wait Error]: {e}")
+      await interaction.followup.send(
+          f"❌ Đã xảy ra lỗi khi nhận ảnh bill: `{e}`"
+      )
 
   @discord.ui.button(
       label="Không mua",
