@@ -5,6 +5,7 @@ import json
 import os
 import re
 from threading import Thread
+import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
@@ -61,7 +62,8 @@ GRANTED_LOG_FILE = "granted_drive_history.json"
 ADMIN_DISCORD_ID = 1147472701410263041
 SUPPLIER_ROLE_NAME = "Supplier"
 WELCOME_CHANNEL_ID = 1578977253839081613
-MAIL_CHANNEL_MENTION = "<#1578980935901126726>"
+SHOW_EMAIL_CHANNEL_ID = 1578980935901126726
+MAIL_CHANNEL_MENTION = f"<#{SHOW_EMAIL_CHANNEL_ID}>"
 DEFAULT_DAILY_LIMIT = 2
 
 user_limits: dict[int, dict] = {}
@@ -233,6 +235,107 @@ def extract_drive_id(url_or_id: str) -> str | None:
   if re.fullmatch(r"[a-zA-Z0-9_-]{15,}", url_or_id.strip()):
     return url_or_id.strip()
   return None
+
+
+# ================= KHÔI PHỤC DỮ LIỆU TỪ LỊCH SỬ DISCORD =================
+async def recover_data_from_discord_history() -> tuple[int, int]:
+  recovered_emails = 0
+  recovered_uploads = 0
+
+  user_data = load_user_emails()
+  map_data = load_json(MESSAGE_MAP_FILE)
+  pending_data = load_json(PENDING_UPLOAD_FILE)
+  bonus_data = load_json(BONUS_FILE)
+
+  email_channel = bot.get_channel(SHOW_EMAIL_CHANNEL_ID)
+  if email_channel is None:
+    try:
+      email_channel = await bot.fetch_channel(SHOW_EMAIL_CHANNEL_ID)
+    except Exception:
+      email_channel = None
+
+  if isinstance(email_channel, discord.TextChannel):
+    email_regex = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
+    bot_reg_pattern = re.compile(
+        r"EMAIL REGISTERED[\s\S]*?<@!?(\d+)>[\s\S]*?`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`"
+    )
+    try:
+      async for msg in email_channel.history(limit=1000, oldest_first=True):
+        if msg.author.bot:
+          m = bot_reg_pattern.search(msg.content or "")
+          if m:
+            uid, mail = m.group(1), m.group(2).strip()
+            if user_data.get(uid) != mail:
+              user_data[uid] = mail
+              recovered_emails += 1
+        else:
+          raw = (msg.content or "").strip()
+          if re.match(email_regex, raw):
+            uid = str(msg.author.id)
+            if uid not in user_data:
+              user_data[uid] = raw
+              recovered_emails += 1
+    except Exception as e:
+      print(f"[Recover Email History Error]: {e}")
+
+  item_md_pattern = re.compile(
+      r"\*\*📂 Item:\*\*\s*\[([^\]]+)\]\((https?://[^\)]+)\)"
+  )
+  change_pattern = re.compile(
+      r"EMAIL UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*📧 Current:\*\*\s*`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`"
+  )
+  limit_pattern = re.compile(
+      r"APPROVAL LIMIT UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*🔢 New limit:\*\*\s*`(\d+)`"
+  )
+
+  for guild in bot.guilds:
+    for channel in guild.text_channels:
+      perms = channel.permissions_for(guild.me)
+      if not perms.read_message_history or not perms.view_channel:
+        continue
+      try:
+        async for msg in channel.history(limit=300, oldest_first=True):
+          text = msg.content or ""
+          if msg.author.bot and "DRIVE ACCESS REQUEST" in text:
+            m_item = item_md_pattern.search(text)
+            if m_item:
+              item_name = m_item.group(1).strip()
+              drive_link = m_item.group(2).strip()
+              item_id = extract_drive_id(drive_link)
+              if item_id:
+                msg_id_str = str(msg.id)
+                if msg_id_str not in map_data or item_id not in pending_data:
+                  recovered_uploads += 1
+                map_data[msg_id_str] = {
+                    "item_id": item_id,
+                    "item_name": item_name,
+                    "drive_link": drive_link,
+                }
+                pending_data[item_id] = {
+                    "item_name": item_name,
+                    "drive_link": drive_link,
+                }
+          elif msg.author.bot and "EMAIL UPDATED" in text:
+            m_chg = change_pattern.search(text)
+            if m_chg:
+              user_data[m_chg.group(1)] = m_chg.group(2).strip()
+          elif msg.author.bot and "APPROVAL LIMIT UPDATED" in text:
+            m_lim = limit_pattern.search(text)
+            if m_lim:
+              bonus_data[m_lim.group(1)] = int(m_lim.group(2))
+      except Exception as e:
+        print(f"[Recover Channel {channel.name} Error]: {e}")
+
+  save_user_emails(user_data)
+  save_json(MESSAGE_MAP_FILE, map_data)
+  save_json(PENDING_UPLOAD_FILE, pending_data)
+  save_json(BONUS_FILE, bonus_data)
+
+  print(
+      f"♻️ Đã đồng bộ từ lịch sử Discord: {len(user_data)} email,"
+      f" {len(map_data)} khung upload."
+  )
+  return recovered_emails, recovered_uploads
 
 
 # ================= GOOGLE DRIVE API =================
@@ -615,174 +718,232 @@ class PremiumRatingView(discord.ui.View):
     return btn
 
 
-# ================= VIEW NÚT DUYỆT LINK VĨNH CỮU =================
+# ================= XỬ LÝ DUYỆT LINK =================
+async def handle_approve_link_interaction(
+    interaction: discord.Interaction, explicit_item_id: str | None = None
+) -> None:
+  await interaction.response.defer(ephemeral=True, thinking=True)
+
+  try:
+    user = interaction.user
+    user_id = user.id
+    user_str_id = str(user_id)
+    today_str = now_vn().date().isoformat()
+    reset_left = get_resets_after_str()
+    user_data = load_user_emails()
+
+    if user_str_id not in user_data:
+      msg_no_mail = (
+          "⛔ **EMAIL NOT REGISTERED**\n"
+          f"> **👤 Member:** {user.mention}\n"
+          "> **✉️ Email:** `Not registered`\n"
+          f"> **⏳ Action:** Register your Gmail at {MAIL_CHANNEL_MENTION}"
+          " first to approve links"
+      )
+      await interaction.followup.send(msg_no_mail, ephemeral=True)
+      return
+
+    target_email = user_data[user_str_id]
+    is_admin = user_id == ADMIN_DISCORD_ID
+
+    bonus_data = load_json(BONUS_FILE)
+    actual_limit = (
+        999999
+        if is_admin
+        else bonus_data.get(user_str_id, DEFAULT_DAILY_LIMIT)
+    )
+
+    if (
+        user_id not in user_limits
+        or user_limits[user_id]["date"] != today_str
+    ):
+      user_limits[user_id] = {"date": today_str, "count": 0}
+
+    if not is_admin and user_limits[user_id]["count"] >= actual_limit:
+      msg_limit = (
+          "⛔ **DAILY APPROVAL LIMIT REACHED**\n"
+          f"> **👤 Member:** {user.mention}\n"
+          f"> **📧 Email:** `{target_email}`\n"
+          f"> **⏳ Remaining approvals:** `0 - resets after {reset_left}`"
+      )
+      await interaction.followup.send(msg_limit, ephemeral=True)
+      return
+
+    target_item_id = explicit_item_id
+    map_data = load_json(MESSAGE_MAP_FILE)
+    pending_data = load_json(PENDING_UPLOAD_FILE)
+
+    if not target_item_id and interaction.message:
+      mapped = map_data.get(str(interaction.message.id))
+      if isinstance(mapped, dict):
+        target_item_id = mapped.get("item_id")
+      elif isinstance(mapped, str):
+        target_item_id = mapped
+
+    if not target_item_id and interaction.message and interaction.message.content:
+      target_item_id = extract_drive_id(interaction.message.content)
+
+    if not target_item_id and pending_data:
+      keys = list(pending_data.keys())
+      if keys:
+        target_item_id = keys[-1]
+
+    if not target_item_id:
+      await interaction.followup.send(
+          "❌ Không tìm thấy thông tin tệp Drive cho nút bấm này.",
+          ephemeral=True,
+      )
+      return
+
+    already_in_drive = await asyncio.to_thread(
+        email_already_in_drive_permissions, target_item_id, target_email
+    )
+    if already_in_drive or (
+        not is_admin and has_already_received_access(user_id, target_item_id)
+    ):
+      mark_access_granted(user_id, target_item_id)
+      await interaction.followup.send(
+          "*You already have access to this link... 😅*",
+          ephemeral=True,
+      )
+      return
+
+    ok, item_name, web_link, is_folder_or_err = get_drive_metadata_and_share(
+        target_item_id, target_email
+    )
+    if not ok:
+      await interaction.followup.send(
+          f"❌ Lỗi hệ thống Drive: `{is_folder_or_err}`", ephemeral=True
+      )
+      return
+
+    if not is_admin:
+      user_limits[user_id]["count"] += 1
+    mark_access_granted(user_id, target_item_id)
+
+    remaining_val = (
+        "∞"
+        if is_admin
+        else max(0, actual_limit - user_limits[user_id]["count"])
+    )
+
+    saved_meta = pending_data.get(target_item_id, {})
+    display_name = saved_meta.get("item_name") or item_name
+    display_link = saved_meta.get("drive_link") or web_link
+
+    approved_reply = (
+        "✅ **DRIVE ACCESS APPROVED**\n"
+        f"> > **👤 Approved by:** {user.mention}\n"
+        f"> > **📂 Item:** [{display_name}]({display_link})\n"
+        f"> > **✉️ Email:** `{target_email}`\n"
+        f"> > **⏳ Remaining approvals:** `{remaining_val} (Resets after"
+        f" {reset_left})`"
+    )
+    await interaction.followup.send(approved_reply, ephemeral=True)
+
+    try:
+      admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
+          ADMIN_DISCORD_ID
+      )
+      if admin_user:
+        approved_at_str = now_vn().strftime("%H:%M - %d/%m/%Y")
+        suspect_tag = " 🚨 *(SUSPECT)*" if is_suspect_user(user_id) else ""
+        admin_log_msg = (
+            "📋 **DRIVE ACCESS STATUS**\n"
+            f"> > **👤 Member:** {user.mention}{suspect_tag}\n"
+            f"> > **📂 Item:** [{display_name}]({display_link})\n"
+            f"> > **📧 Registered email:** `{target_email}`\n"
+            f"> > **🕒 Approved at:** `{approved_at_str}`"
+        )
+        await admin_user.send(admin_log_msg)
+    except Exception as e:
+      print(f"[Admin DM Notification Error]: {e}")
+
+  except Exception as e:
+    print(f"[Button Error]: {e}")
+    try:
+      await interaction.followup.send(
+          f"❌ Đã xảy ra lỗi hệ thống: {e}", ephemeral=True
+      )
+    except Exception:
+      pass
+
+
+class DynamicApproveButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"approve_drive:(?P<item_id>[a-zA-Z0-9_-]+)",
+):
+
+  def __init__(self, item_id: str):
+    super().__init__(
+        discord.ui.Button(
+            label="Approve Link",
+            style=discord.ButtonStyle.green,
+            emoji="✅",
+            custom_id=f"approve_drive:{item_id}",
+        )
+    )
+    self.item_id = item_id
+
+  @classmethod
+  async def from_custom_id(
+      cls,
+      interaction: discord.Interaction,
+      item: discord.ui.Button,
+      match: re.Match[str],
+      /,
+  ):
+    return cls(match["item_id"])
+
+  async def callback(self, interaction: discord.Interaction) -> None:
+    await handle_approve_link_interaction(interaction, self.item_id)
+
+
 class PersistentUploadView(discord.ui.View):
 
   def __init__(self, item_id: str | None = None):
     super().__init__(timeout=None)
     self.item_id = item_id
-
-  @discord.ui.button(
-      label="Approve Link",
-      style=discord.ButtonStyle.green,
-      emoji="✅",
-      custom_id="persistent_upload_approve_v6_ultimate",
-  )
-  async def approve_btn(
-      self, interaction: discord.Interaction, button: discord.ui.Button
-  ):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-
-    try:
-      user = interaction.user
-      user_id = user.id
-      user_str_id = str(user_id)
-      today_str = now_vn().date().isoformat()
-      reset_left = get_resets_after_str()
-      user_data = load_user_emails()
-
-      if user_str_id not in user_data:
-        msg_no_mail = (
-            "⛔ **EMAIL NOT REGISTERED**\n"
-            f"> **👤 Member:** {user.mention}\n"
-            "> **✉️ Email:** `Not registered`\n"
-            f"> **⏳ Action:** Register your Gmail at {MAIL_CHANNEL_MENTION}"
-            " first to approve links"
-        )
-        await interaction.followup.send(msg_no_mail, ephemeral=True)
-        return
-
-      target_email = user_data[user_str_id]
-      is_admin = user_id == ADMIN_DISCORD_ID
-
-      bonus_data = load_json(BONUS_FILE)
-      actual_limit = (
-          999999
-          if is_admin
-          else bonus_data.get(user_str_id, DEFAULT_DAILY_LIMIT)
+    if item_id:
+      self.add_item(DynamicApproveButton(item_id))
+    else:
+      btn = discord.ui.Button(
+          label="Approve Link",
+          style=discord.ButtonStyle.green,
+          emoji="✅",
+          custom_id="persistent_upload_approve_v6_ultimate",
       )
+      btn.callback = self._legacy_callback
+      self.add_item(btn)
 
-      if (
-          user_id not in user_limits
-          or user_limits[user_id]["date"] != today_str
-      ):
-        user_limits[user_id] = {"date": today_str, "count": 0}
-
-      if not is_admin and user_limits[user_id]["count"] >= actual_limit:
-        msg_limit = (
-            "⛔ **DAILY APPROVAL LIMIT REACHED**\n"
-            f"> **👤 Member:** {user.mention}\n"
-            f"> **📧 Email:** `{target_email}`\n"
-            f"> **⏳ Remaining approvals:** `0 - resets after {reset_left}`"
-        )
-        await interaction.followup.send(msg_limit, ephemeral=True)
-        return
-
-      target_item_id = self.item_id
-      map_data = load_json(MESSAGE_MAP_FILE)
-      pending_data = load_json(PENDING_UPLOAD_FILE)
-
-      if not target_item_id and interaction.message:
-        mapped = map_data.get(str(interaction.message.id))
-        if isinstance(mapped, dict):
-          target_item_id = mapped.get("item_id")
-        elif isinstance(mapped, str):
-          target_item_id = mapped
-
-      if not target_item_id and pending_data:
-        keys = list(pending_data.keys())
-        if keys:
-          target_item_id = keys[-1]
-
-      if not target_item_id:
-        await interaction.followup.send(
-            "❌ Không tìm thấy thông tin tệp Drive cho nút bấm này.",
-            ephemeral=True,
-        )
-        return
-
-      already_in_drive = await asyncio.to_thread(
-          email_already_in_drive_permissions, target_item_id, target_email
-      )
-      if already_in_drive or (
-          not is_admin and has_already_received_access(user_id, target_item_id)
-      ):
-        mark_access_granted(user_id, target_item_id)
-        await interaction.followup.send(
-            "*You already have access to this link... 😅*",
-            ephemeral=True,
-        )
-        return
-
-      ok, item_name, web_link, is_folder_or_err = get_drive_metadata_and_share(
-          target_item_id, target_email
-      )
-      if not ok:
-        await interaction.followup.send(
-            f"❌ Lỗi hệ thống Drive: `{is_folder_or_err}`", ephemeral=True
-        )
-        return
-
-      if not is_admin:
-        user_limits[user_id]["count"] += 1
-      mark_access_granted(user_id, target_item_id)
-
-      remaining_val = (
-          "∞"
-          if is_admin
-          else max(0, actual_limit - user_limits[user_id]["count"])
-      )
-
-      saved_meta = pending_data.get(target_item_id, {})
-      display_name = saved_meta.get("item_name") or item_name
-      display_link = saved_meta.get("drive_link") or web_link
-
-      approved_reply = (
-          "✅ **DRIVE ACCESS APPROVED**\n"
-          f"> > **👤 Approved by:** {user.mention}\n"
-          f"> > **📂 Item:** [{display_name}]({display_link})\n"
-          f"> > **✉️ Email:** `{target_email}`\n"
-          f"> > **⏳ Remaining approvals:** `{remaining_val} (Resets after"
-          f" {reset_left})`"
-      )
-      await interaction.followup.send(approved_reply, ephemeral=True)
-
-      try:
-        admin_user = bot.get_user(ADMIN_DISCORD_ID) or await bot.fetch_user(
-            ADMIN_DISCORD_ID
-        )
-        if admin_user:
-          approved_at_str = now_vn().strftime("%H:%M - %d/%m/%Y")
-          suspect_tag = " 🚨 *(SUSPECT)*" if is_suspect_user(user_id) else ""
-          admin_log_msg = (
-              "📋 **DRIVE ACCESS STATUS**\n"
-              f"> > **👤 Member:** {user.mention}{suspect_tag}\n"
-              f"> > **📂 Item:** [{display_name}]({display_link})\n"
-              f"> > **📧 Registered email:** `{target_email}`\n"
-              f"> > **🕒 Approved at:** `{approved_at_str}`"
-          )
-          await admin_user.send(admin_log_msg)
-      except Exception as e:
-        print(f"[Admin DM Notification Error]: {e}")
-
-    except Exception as e:
-      print(f"[Button Error]: {e}")
-      try:
-        await interaction.followup.send(
-            f"❌ Đã xảy ra lỗi hệ thống: {e}", ephemeral=True
-        )
-      except Exception:
-        pass
+  async def _legacy_callback(self, interaction: discord.Interaction) -> None:
+    await handle_approve_link_interaction(interaction, self.item_id)
 
 
-# ================= SỰ KIỆN KHỞI ĐỘNG =================
+# ================= SỰ KIỆN KHỞI ĐỘNG & LỆNH !RESET =================
 @bot.event
 async def on_ready():
+  await recover_data_from_discord_history()
+  bot.add_dynamic_items(DynamicApproveButton)
   bot.add_view(PersistentUploadView())
   bot.add_view(PersistentTicketPanelView())
   bot.add_view(TicketDecisionView(discord.Object(id=0)))
   bot.add_view(PremiumRatingView())
   print(f"🤖 Bot đã sẵn sàng phục vụ với tên: {bot.user}")
+
+
+@bot.command(name="reset")
+async def reset_cmd(ctx: commands.Context):
+  if not is_admin_user(ctx.author, ctx.guild):
+    return
+  await ctx.send("⏳ Đang khôi phục lại email và khung upload từ lịch sử...")
+  await recover_data_from_discord_history()
+  user_data = load_user_emails()
+  map_data = load_json(MESSAGE_MAP_FILE)
+  await ctx.send(
+      f"✅ Hoàn tất! Hiện có **{len(user_data)}** email và **{len(map_data)}**"
+      " khung upload đã được lưu."
+  )
 
 
 # ================= LỆNH NHÁI LẠI TIN NHẮN & ẢNH (!ngu) =================
@@ -1004,7 +1165,6 @@ async def upload_cmd(ctx: commands.Context):
 
   staged = staged_uploads.get(ctx.author.id)
 
-  # Lần 2: Đã có dữ liệu đã hỏi từ lần 1 -> gõ !upload ở kênh bất kỳ để đăng khung
   if staged and staged.get("ready"):
     item_id = staged["item_id"]
     item_name = staged["item_name"]
@@ -1041,7 +1201,6 @@ async def upload_cmd(ctx: commands.Context):
     del staged_uploads[ctx.author.id]
     return
 
-  # Lần 1: Hỏi file hay folder -> duration hoặc số file -> size -> link drive
   def check_same_user_channel(m: discord.Message):
     return m.author.id == ctx.author.id and m.channel.id == ctx.channel.id
 
@@ -1201,16 +1360,63 @@ async def teaser2_cmd(ctx: commands.Context):
     os.remove(PENDING_TEASER_FILE)
 
 
-# ================= XỬ LÝ MENTION ADD ROLE (@bot @user @role), ĐĂNG KÝ EMAIL & HẠN MỨC =================
+# ================= TỰ CẬP NHẬT REALTIME & XỬ LÝ TIN NHẮN =================
 @bot.event
 async def on_message(message: discord.Message):
+  content = (message.content or "").strip()
+  email_pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
+
+  if message.author.bot and "DRIVE ACCESS REQUEST" in content:
+    m_item = re.search(
+        r"\*\*📂 Item:\*\*\s*\[([^\]]+)\]\((https?://[^\)]+)\)", content
+    )
+    if m_item:
+      item_name = m_item.group(1).strip()
+      drive_link = m_item.group(2).strip()
+      item_id = extract_drive_id(drive_link)
+      if item_id:
+        map_data = load_json(MESSAGE_MAP_FILE)
+        pending_data = load_json(PENDING_UPLOAD_FILE)
+        map_data[str(message.id)] = {
+            "item_id": item_id,
+            "item_name": item_name,
+            "drive_link": drive_link,
+        }
+        pending_data[item_id] = {
+            "item_name": item_name,
+            "drive_link": drive_link,
+        }
+        save_json(MESSAGE_MAP_FILE, map_data)
+        save_json(PENDING_UPLOAD_FILE, pending_data)
+    return
+
+  if message.author.bot and "EMAIL REGISTERED" in content:
+    m_reg = re.search(
+        r"EMAIL REGISTERED[\s\S]*?<@!?(\d+)>[\s\S]*?`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`",
+        content,
+    )
+    if m_reg:
+      user_data = load_user_emails()
+      user_data[m_reg.group(1)] = m_reg.group(2).strip()
+      save_user_emails(user_data)
+    return
+
+  if message.author.bot and "EMAIL UPDATED" in content:
+    m_chg = re.search(
+        r"EMAIL UPDATED[\s\S]*?<@!?(\d+)>[\s\S]*?\*\*📧 Current:\*\*\s*`([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)`",
+        content,
+    )
+    if m_chg:
+      user_data = load_user_emails()
+      user_data[m_chg.group(1)] = m_chg.group(2).strip()
+      save_user_emails(user_data)
+    return
+
   if message.author.bot:
     return
 
-  content = message.content.strip()
   user_str_id = str(message.author.id)
 
-  # 1) Cú pháp: @bot @user @role
   if (
       bot.user
       and message.guild
@@ -1245,7 +1451,6 @@ async def on_message(message: discord.Message):
       )
       return
 
-  # 2) Lệnh đặt hạn mức trực tiếp: ![số] @user
   if content.startswith("!"):
     match_custom_limit = re.match(r"^!(\d+)\s+<@!?(\d+)>$", content)
     if match_custom_limit and is_admin_user(message.author, message.guild):
@@ -1278,8 +1483,6 @@ async def on_message(message: discord.Message):
       await message.reply(limit_msg)
       return
 
-  # 3) Đăng ký email
-  email_pattern = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
   if re.match(email_pattern, content):
     user_data = load_user_emails()
     if user_str_id in user_data:
@@ -1307,4 +1510,21 @@ async def on_message(message: discord.Message):
 
 
 keep_alive()
-bot.run(os.environ["DISCORD_TOKEN"].strip())
+token = os.environ["DISCORD_TOKEN"].strip()
+
+while True:
+  try:
+    bot.run(token)
+  except discord.errors.HTTPException as e:
+    if e.status == 429:
+      print(
+          "⚠️ Dính 429 Too Many Requests, tạm nghỉ 15 phút rồi tự kết nối"
+          " lại..."
+      )
+      time.sleep(900)
+    else:
+      print(f"⚠️ Lỗi HTTP {e.status}, thử lại sau 60s...")
+      time.sleep(60)
+  except Exception as e:
+    print(f"⚠️ Lỗi kết nối: {e}, thử lại sau 60s...")
+    time.sleep(60)
